@@ -30,22 +30,7 @@ fn match_provider(url: &str) -> Option<(&'static str, &'static str)> {
 
 // --- ZhiPu fetch ---
 
-async fn fetch_zhipu_usage(token: &str) -> Result<UsageInfo, ProviderError> {
-    let client = Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| ProviderError(e.to_string()))?;
-
-    let resp: Value = client
-        .get("https://open.bigmodel.cn/api/monitor/usage/quota/limit")
-        .header("Authorization", format!("Bearer {}", token))
-        .send()
-        .await
-        .map_err(|e| ProviderError(format!("request failed: {}", e)))?
-        .json()
-        .await
-        .map_err(|e| ProviderError(format!("decode failed: {}", e)))?;
-
+fn parse_zhipu_usage(resp: &Value) -> UsageInfo {
     let limits = resp
         .get("data")
         .and_then(|d| d.get("limits"))
@@ -76,18 +61,20 @@ async fn fetch_zhipu_usage(token: &str) -> Result<UsageInfo, ProviderError> {
             continue;
         }
 
-        if limit_type != "TOKENS_LIMIT" {
+        if !matches!(limit_type, "TOKENS_LIMIT" | "CREDIT_LIMIT") {
             continue;
         }
         let unit = limit.get("unit").and_then(|v| v.as_i64()).unwrap_or(-1);
         if let Some((_, label)) = target_units.iter().find(|(u, _)| *u == unit) {
-            quotas.push(QuotaInfo {
-                label: label.to_string(),
-                percentage: limit.get("percentage").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                next_reset_time: limit.get("nextResetTime").and_then(|v| v.as_i64()).unwrap_or(0),
-                remaining: None,
-                usage: None,
-            });
+            if !quotas.iter().any(|q: &QuotaInfo| q.label == *label) {
+                quotas.push(QuotaInfo {
+                    label: label.to_string(),
+                    percentage: limit.get("percentage").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    next_reset_time: limit.get("nextResetTime").and_then(|v| v.as_i64()).unwrap_or(0),
+                    remaining: None,
+                    usage: None,
+                });
+            }
         }
     }
 
@@ -108,10 +95,29 @@ async fn fetch_zhipu_usage(token: &str) -> Result<UsageInfo, ProviderError> {
         });
     }
 
-    Ok(UsageInfo {
+    UsageInfo {
         provider_name: "ZhiPu".to_string(),
         quotas,
-    })
+    }
+}
+
+async fn fetch_zhipu_usage(token: &str) -> Result<UsageInfo, ProviderError> {
+    let client = Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| ProviderError(e.to_string()))?;
+
+    let resp: Value = client
+        .get("https://open.bigmodel.cn/api/monitor/usage/quota/limit")
+        .header("Authorization", format!("Bearer {}", token))
+        .send()
+        .await
+        .map_err(|e| ProviderError(format!("request failed: {}", e)))?
+        .json()
+        .await
+        .map_err(|e| ProviderError(format!("decode failed: {}", e)))?;
+
+    Ok(parse_zhipu_usage(&resp))
 }
 
 // --- Kimi fetch ---
@@ -272,4 +278,47 @@ pub async fn get_usage(base_url: &str, auth_token: &str) -> Result<Option<UsageI
     };
 
     Ok(Some(usage))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_zhipu_tokens_limit_and_credit_limit() {
+        let tokens_resp = json!({
+            "data": {
+                "limits": [
+                    { "type": "TOKENS_LIMIT", "unit": 3, "percentage": 25.0, "nextResetTime": 1000 },
+                    { "type": "TOKENS_LIMIT", "unit": 6, "percentage": 60.0, "nextResetTime": 2000 },
+                    { "type": "TIME_LIMIT", "usage": 100, "currentValue": 20, "remaining": 80, "nextResetTime": 3000 }
+                ]
+            }
+        });
+        let credit_resp = json!({
+            "data": {
+                "limits": [
+                    { "type": "CREDIT_LIMIT", "unit": 3, "percentage": 25.0, "nextResetTime": 1000 },
+                    { "type": "CREDIT_LIMIT", "unit": 6, "percentage": 60.0, "nextResetTime": 2000 },
+                    { "type": "TIME_LIMIT", "usage": 100, "currentValue": 20, "remaining": 80, "nextResetTime": 3000 }
+                ]
+            }
+        });
+
+        for resp in [&tokens_resp, &credit_resp] {
+            let info = parse_zhipu_usage(resp);
+            assert_eq!(info.provider_name, "ZhiPu");
+            assert_eq!(info.quotas.len(), 3);
+            assert_eq!(info.quotas[0].label, "5h");
+            assert_eq!(info.quotas[0].percentage, 25.0);
+            assert_eq!(info.quotas[0].next_reset_time, 1000);
+            assert_eq!(info.quotas[1].label, "Weekly");
+            assert_eq!(info.quotas[1].percentage, 60.0);
+            assert_eq!(info.quotas[1].next_reset_time, 2000);
+            assert_eq!(info.quotas[2].label, "MCP");
+            assert_eq!(info.quotas[2].percentage, 20.0);
+            assert_eq!(info.quotas[2].remaining.as_deref(), Some("80/100"));
+        }
+    }
 }
